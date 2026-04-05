@@ -4,12 +4,11 @@ import { PLAN_LIMITS } from "@/lib/plan-limits";
 import prisma from "@/lib/db";
 import { type DayStats } from "@/types/api";
 
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes — only applies to today's row
+const STALE_RESERVATION_MS = 15 * 60 * 1000; // 15 minutes
+
 function err(status: number, message: string): Response {
   return Response.json({ error: message }, { status });
-}
-
-function todayKey(): string {
-  return new Date().toISOString().slice(0, 10);
 }
 
 function buildDateRange(days: number): string[] {
@@ -22,11 +21,11 @@ function buildDateRange(days: number): string[] {
   return keys;
 }
 
-async function queryDayStats(
+async function queryRawDayStats(
   userId: number,
   dateKey: string
 ): Promise<{ committed: number; reserved: number }> {
-  const staleThreshold = new Date(Date.now() - 15 * 60 * 1000);
+  const staleThreshold = new Date(Date.now() - STALE_RESERVATION_MS);
 
   const [committed, reserved] = await Promise.all([
     prisma.daily_usage_events.count({
@@ -43,6 +42,54 @@ async function queryDayStats(
   ]);
 
   return { committed, reserved };
+}
+
+/**
+ * Returns precomputed stats from cache if available and fresh.
+ * Falls back to querying raw events and writes the result to cache.
+ *
+ * Cache staleness rules:
+ * - Past days: immutable once written — cache hit always wins.
+ * - Today: cache expires after CACHE_TTL_MS (5 min) to reflect recent events.
+ */
+async function getOrComputeDayStats(
+  userId: number,
+  dateKey: string,
+  today: string
+): Promise<{ committed: number; reserved: number }> {
+  const cached = await prisma.daily_usage_cache.findUnique({
+    where: { user_id_date_key: { user_id: userId, date_key: dateKey } },
+  });
+
+  if (cached) {
+    const isPastDay = dateKey < today;
+    const isStale =
+      !isPastDay && Date.now() - cached.computed_at.getTime() > CACHE_TTL_MS;
+
+    if (!isStale) {
+      return { committed: cached.committed, reserved: cached.reserved };
+    }
+  }
+
+  // Cache miss or stale — query raw events and update cache
+  const stats = await queryRawDayStats(userId, dateKey);
+
+  await prisma.daily_usage_cache.upsert({
+    where: { user_id_date_key: { user_id: userId, date_key: dateKey } },
+    create: {
+      user_id: userId,
+      date_key: dateKey,
+      committed: stats.committed,
+      reserved: stats.reserved,
+    },
+    update: {
+      committed: stats.committed,
+      reserved: stats.reserved,
+      computed_at: new Date(),
+    },
+  });
+
+  return stats;
 }
 
 export async function GET(request: NextRequest): Promise<Response> {
@@ -68,10 +115,11 @@ export async function GET(request: NextRequest): Promise<Response> {
 
   const dailyLimit = PLAN_LIMITS[user.plan_tier] ?? 30;
 
-  // 4. Build date range and query raw events
+  // 4. Build date range and fetch stats (via cache with raw-query fallback)
+  const today = new Date().toISOString().slice(0, 10);
   const dateKeys = buildDateRange(days);
   const rawStats = await Promise.all(
-    dateKeys.map((dateKey) => queryDayStats(userId, dateKey))
+    dateKeys.map((dateKey) => getOrComputeDayStats(userId, dateKey, today))
   );
 
   // 5. Assemble per-day stats
